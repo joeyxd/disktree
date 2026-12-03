@@ -637,6 +637,8 @@ fn to_tree(nodes: Vec<super::TreeNode>, mount: PathBuf, errors: u64, secs: f64) 
             parent: if i == 0 { None } else { Some(n.parent) },
             children: Vec::new(),
             deleted: false,
+            // The MFT reader does not decode $STANDARD_INFORMATION times yet.
+            mtime: 0,
         });
     }
     for i in (1..out.len()).rev() {

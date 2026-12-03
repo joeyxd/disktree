@@ -466,6 +466,7 @@ mod tests {
             parent: None,
             children: (1..=n).collect(),
             deleted: false,
+            mtime: 0,
         }];
         for i in 0..n {
             nodes.push(Node {
@@ -477,6 +478,7 @@ mod tests {
                 parent: Some(0),
                 children: Vec::new(),
                 deleted: false,
+                mtime: 0,
             });
         }
         crate::app::App::new(Tree {

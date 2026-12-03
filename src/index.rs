@@ -66,6 +66,19 @@ pub struct Node {
     /// indices (such as a set of marked rows) do not dangle; use
     /// [`Tree::is_gone`] to test whether one is still live.
     pub deleted: bool,
+    /// Last modification time of this entry itself, in whole Unix seconds; 0 when
+    /// unknown. A directory's own time changes only when its direct entries do, so a
+    /// caller wanting "newest change anywhere inside" rolls it up over the subtree.
+    /// On Windows it comes from the cached directory entry, at no extra cost.
+    pub mtime: u32,
+}
+
+/// Whole Unix seconds of a metadata's modification time; 0 when unknown.
+pub fn mtime_of(meta: &fs::Metadata) -> u32 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
 }
 
 /// A scanned directory tree, stored as a flat arena.
@@ -135,6 +148,7 @@ struct ScanEntry {
     is_dir: bool,
     size: u64,
     n_files: u64,
+    mtime: u32,
     children: Vec<ScanEntry>,
 }
 
@@ -179,7 +193,8 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
     let start = Instant::now();
     let root_name = OsString::from(root.display().to_string());
     let pool = io_pool(threads);
-    let entry = pool.install(|| scan_dir(root_name, &root, progress));
+    let root_mtime = fs::metadata(&root).map_or(0, |m| mtime_of(&m));
+    let entry = pool.install(|| scan_dir(root_name, &root, root_mtime, progress));
     let scan_secs = start.elapsed().as_secs_f64();
 
     let expected =
@@ -193,6 +208,7 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
         parent: None,
         children: Vec::new(),
         deleted: false,
+        mtime: entry.mtime,
     });
 
     let mut stack: Vec<(usize, Vec<ScanEntry>)> = vec![(0, entry.children)];
@@ -207,6 +223,7 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
                 parent: Some(parent_idx),
                 children: Vec::new(),
                 deleted: false,
+                mtime: child.mtime,
             });
             nodes[parent_idx].children.push(idx);
             if !child.children.is_empty() {
@@ -224,7 +241,7 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
     }
 }
 
-fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
+fn scan_dir(name: OsString, path: &Path, mtime: u32, progress: &ScanProgress) -> ScanEntry {
     // Counters are accumulated locally and published once per directory. Doing
     // it per entry puts 32 workers on the same cache line for no extra fidelity.
     let mut n_files_here = 0u64;
@@ -241,7 +258,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
     }
 
     let mut children: Vec<ScanEntry> = Vec::new();
-    let mut subdirs: Vec<(OsString, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(OsString, PathBuf, u32)> = Vec::new();
 
     let read_dir = match fs::read_dir(path) {
         Ok(rd) => rd,
@@ -252,6 +269,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
                 is_dir: true,
                 size: 0,
                 n_files: 0,
+                mtime,
                 children,
             };
         }
@@ -290,22 +308,24 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
                 is_dir: false,
                 size: 0,
                 n_files: 0,
+                mtime: entry.metadata().map_or(0, |m| mtime_of(&m)),
                 children: Vec::new(),
             });
             continue;
         }
 
         if file_type.is_dir() {
-            subdirs.push((entry.file_name(), entry.path()));
+            let mtime = entry.metadata().map_or(0, |m| mtime_of(&m));
+            subdirs.push((entry.file_name(), entry.path(), mtime));
         } else {
             // On Windows this is served from the cached directory entry and
             // cannot fail; on other platforms it can, and a silent 0 would be
             // reported as a real size, so count it.
-            let size = match entry.metadata() {
-                Ok(m) => m.len(),
+            let (size, mtime) = match entry.metadata() {
+                Ok(m) => (m.len(), mtime_of(&m)),
                 Err(_) => {
                     errors_here += 1;
-                    0
+                    (0, 0)
                 }
             };
             n_files_here += 1;
@@ -315,6 +335,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
                 is_dir: false,
                 size,
                 n_files: 1,
+                mtime,
                 children: Vec::new(),
             });
         }
@@ -330,7 +351,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
 
     let mut scanned_dirs: Vec<ScanEntry> = subdirs
         .into_par_iter()
-        .map(|(name, path)| scan_dir(name, &path, progress))
+        .map(|(name, path, mtime)| scan_dir(name, &path, mtime, progress))
         .collect();
     children.append(&mut scanned_dirs);
 
@@ -341,6 +362,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
         is_dir: true,
         size,
         n_files,
+        mtime,
         children,
     }
 }
@@ -397,6 +419,14 @@ mod tests {
 
         let inner = child_by_name(&tree, sub, "inner");
         assert_eq!(tree.path_of(inner), root.join("sub").join("inner"));
+
+        // Every entry carries its own modification time, close to now for a fresh fixture.
+        let now = mtime_of(&fs::metadata(&root).unwrap());
+        let a = child_by_name(&tree, tree.root, "a.txt");
+        for id in [tree.root, sub, inner, a] {
+            let t = tree.nodes[id].mtime;
+            assert!(t > 1_600_000_000 && t <= now + 5, "node {id} has mtime {t}");
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }
